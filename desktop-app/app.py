@@ -1,0 +1,758 @@
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageTk
+
+import batch
+from engine import ANCHOR_LABELS, BLEED_LABELS, STATUS_LABELS, VERSION, Settings, read_and_analyze, read_image
+
+
+INK = "#14312c"
+DARK = "#153f36"
+TEAL = "#08705c"
+PALE = "#e8f0e9"
+BACKGROUND = "#f1f5ef"
+PAPER = "#ffffff"
+MUTED = "#4e6861"
+LINE = "#d4e0d6"
+FONT = "Malgun Gothic"
+FILTERS = {
+    "전체": None, "검토 필요": {"review", "partial"}, "보정됨": {"corrected", "partial"},
+    "표지 제외": {"excluded"}, "정상": {"clean"}, "오류": {"error"}, "대기": {"waiting"},
+}
+VIEWS = ("전체 페이지", "왼쪽 엣지 확대", "오른쪽 엣지 확대")
+
+
+def document_path() -> Path:
+    bundled = Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parent)) / "desktop-algorithm.html"
+    if bundled.is_file():
+        return bundled
+    project = Path(__file__).resolve().parents[1]
+    local_document = project / "edge-analysis" / bundled.name
+    if local_document.is_file():
+        return local_document
+    return project.with_name(f"{project.name}-archive") / "edge-analysis" / bundled.name
+
+
+def place_window(root: tk.Tk) -> None:
+    left, top, right, bottom = 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        area = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(48,0,ctypes.byref(area),0):
+            left,top,right,bottom = area.left,area.top,area.right,area.bottom
+    region_width,region_height=right-left,bottom-top
+    width=min(1260,region_width-36)
+    height=min(860,region_height-64)
+    root.minsize(min(980,width),min(690,height))
+    x=left+(region_width-width)//2
+    y=top+(region_height-height-34)//2
+    root.geometry(f"{width}x{height}{x:+d}{y:+d}")
+
+
+def launch_path(path: Path) -> None:
+    try:
+        os.startfile(str(path))
+    except OSError as exc:
+        messagebox.showerror("열 수 없습니다",str(exc))
+
+
+def draw_guides(photo: Image.Image, record: dict) -> None:
+    draw = ImageDraw.Draw(photo)
+    w,h = photo.size
+    for edge, tint in (("left", "#15866e"), ("right", "#327ab4")):
+        detected = record.get(edge + "_boundary")
+        allowed = record.get(edge + "_limit")
+        if detected is None or allowed is None:
+            continue
+        position = detected if edge=="left" else w-detected-1
+        applied = allowed if edge=="left" else w-allowed-1
+        for y in range(0,h,16):
+            draw.line((position,y,position,y+7),fill="#617b75",width=2)
+        profile = record.get(edge+"_profile")
+        if not profile:
+            draw.line((applied,0,applied,h),fill=tint,width=3)
+            continue
+        points = []
+        for start,end,depth in profile:
+            x = depth if edge=="left" else w-depth-1
+            points.extend(((x,start),(x,end)))
+        draw.line(points,fill=tint,width=3)
+
+
+def preview_render(job, settings, override, previous, directory, view, overlays, size, rears=None):
+    if previous is not None:
+        original = read_image(job.source)
+        result = previous
+        changed = result.get("changed",0)
+        fixed = read_image(directory/"pages"/result["file"]) if changed else original
+    else:
+        prev_rear, next_rear = rears or (None, None)
+        reverse_paths = (prev_rear.source if prev_rear else None, next_rear.source if next_rear else None)
+        original, estimate = read_and_analyze(job.source, settings, override, reverse_paths)
+        result = estimate.record()
+        fixed = estimate.corrected if estimate.corrected is not None else original
+    h,w = original.shape[:2]
+    focus = (0,0,w,h)
+    if view != VIEWS[0]:
+        left = view == VIEWS[1]
+        dx, dy = round(w*.24), round(h*.31)
+        x0 = 0 if left else w-dx
+        center = h//2
+        if fixed is not original:
+            subset = np.s_[:,x0:x0+dx]
+            change_y = np.any(original[subset]!=fixed[subset],axis=2).sum(axis=1)
+            if change_y.any():
+                csum = np.r_[0, np.cumsum(change_y)]
+                length = min(h,dy)
+                center = int(np.argmax(csum[length:]-csum[:-length])) + length//2
+        edge_name = "left" if left else "right"
+        corners = [(start,end) for side,start,end in result.get("corners",[]) if side==edge_name]
+        if corners:
+            start,end = max(corners,key=lambda c:c[1]-c[0])
+            center = (start+end)//2
+        top = min(h-dy,max(0,center-dy//2))
+        focus = (x0,top,x0+dx,top+dy)
+    frames = []
+    for arr in (original,fixed):
+        photo = Image.fromarray(np.ascontiguousarray(arr[:,:,::-1]))
+        if overlays:
+            draw_guides(photo,result)
+        photo = photo.crop(focus)
+        photo.thumbnail(size, Image.Resampling.LANCZOS)
+        frames.append(photo)
+    return frames,result,previous is not None
+
+
+class ScanEdge:
+    def __init__(self, root: tk.Tk, initial_source: Path | None, initial_output: Path | None):
+        self.root = root
+        self.root.title(f"Scan Edge {VERSION} — 책 가장자리 보정")
+        self.root.configure(bg=BACKGROUND)
+        place_window(root)
+        self.root.protocol("WM_DELETE_WINDOW",self.close)
+        self.install_style()
+
+        self.events: queue.Queue = queue.Queue()
+        self.preview_pool = ThreadPoolExecutor(max_workers=1,thread_name_prefix="edge-preview")
+        self.preview_token = 0
+        self.preview_future = None
+        self.preview_timer = None
+        self.resize_timer = None
+        self.rebuild_timer = None
+        self.jobs = []
+        self.by_name = {}
+        self.records = {}
+        self.overrides = {}
+        self.rows = {}
+        self.names_by_iid = {}
+        self.directory = None
+        self.stop_signal = None
+        self.busy = ""
+        self.closing = False
+        self.manual_output = initial_output is not None
+        self.selected = None
+        self.stats = tk.StringVar(value="지원 형식  JPG · PNG · WEBP · BMP")
+        self.activity = tk.StringVar(value="원본 이미지 폴더를 선택하세요.")
+        self.page_info = tk.StringVar(value="목록에서 한 장을 선택하면 보정 결과를 비교할 수 있습니다.")
+        self.selection_name = tk.StringVar(value="페이지 미리보기")
+        self.queue_info = tk.StringVar(value="등록된 이미지 없음")
+        self.source = tk.StringVar(value=str(initial_source or ""))
+        self.output = tk.StringVar(value=str(initial_output or ""))
+        self.inset = tk.StringVar(value="10")
+        self.gray = tk.StringVar(value="8")
+        self.color = tk.StringVar(value="8")
+        self.paper_tone = tk.BooleanVar(value=False)
+        self.showthrough = tk.BooleanVar(value=False)
+        self.practical = tk.BooleanVar(value=False)
+        self.workers = tk.StringVar(value=str(batch.default_workers()))
+        self.search = tk.StringVar()
+        self.filter = tk.StringVar(value="전체")
+        self.view = tk.StringVar(value=VIEWS[0])
+        self.overlays = tk.BooleanVar(value=False)
+        self.build()
+        self.search.trace_add("write",lambda *_:self.defer_rebuild())
+        self.filter.trace_add("write",lambda *_:self.defer_rebuild())
+        self.view.trace_add("write",lambda *_:self.request_preview())
+        for var in (self.inset,self.gray,self.color,self.paper_tone,self.showthrough,self.practical):
+            var.trace_add("write",lambda *_:self.settings_changed())
+        self.root.after(70,self.pump)
+        if initial_source:
+            self.root.after(160,self.load_catalog)
+
+    def install_style(self):
+        style=ttk.Style(self.root)
+        style.theme_use("clam")
+        self.root.option_add("*Font",(FONT,10))
+        style.configure(".",font=(FONT,10),foreground=INK,background=BACKGROUND)
+        style.configure("TLabel",background=BACKGROUND,foreground=INK)
+        style.configure("Muted.TLabel",foreground=MUTED)
+        style.configure("TButton",background=PAPER,foreground=INK,borderwidth=1,padding=(10,6))
+        style.map("TButton",background=[("active",PALE),("disabled",BACKGROUND)])
+        style.configure("Accent.TButton",background=TEAL,foreground=PAPER,padding=(16,7),borderwidth=0,font=(FONT,10,"bold"))
+        style.map("Accent.TButton",background=[("active","#095c4d"),("disabled","#9eb8ae")],foreground=[("disabled",PAPER)])
+        style.configure("Header.TButton",background="#25554a",foreground=PAPER,borderwidth=0,padding=(12,8))
+        style.map("Header.TButton",background=[("active","#30685c")])
+        style.configure("TEntry",fieldbackground=PAPER,bordercolor=LINE,insertcolor=INK,padding=5)
+        style.configure("TSpinbox",fieldbackground=PAPER,bordercolor=LINE,insertcolor=INK,padding=3)
+        style.configure("TCombobox",fieldbackground=PAPER,bordercolor=LINE,arrowsize=14,padding=4)
+        style.map("TCombobox",fieldbackground=[("readonly",PAPER)])
+        style.configure("Treeview",rowheight=28,font=(FONT,9),background=PAPER,fieldbackground=PAPER,
+                        bordercolor=LINE,borderwidth=1)
+        style.configure("Treeview.Heading",background=PALE,foreground=INK,font=(FONT,9,"bold"),padding=5)
+        style.map("Treeview",background=[("selected","#cbe5d8")],foreground=[("selected",INK)])
+        style.configure("Horizontal.TProgressbar",troughcolor="#dce8df",background=TEAL,
+                        lightcolor=TEAL,darkcolor=TEAL,bordercolor="#dce8df",thickness=8)
+        style.configure("TPanedwindow",background=BACKGROUND,sashthickness=8)
+
+    def build(self):
+        header = tk.Frame(self.root,bg=DARK)
+        header.pack(fill="x")
+        brand = tk.Frame(header,bg=DARK)
+        brand.pack(side="left",padx=20,pady=(13,14))
+        tk.Label(brand,text=f"Scan Edge {VERSION}",font=(FONT,21,"bold"),bg=DARK,fg=PAPER).pack(anchor="w")
+        tk.Label(brand,text="책 스캔의 좌우 여백 보정",font=(FONT,9),bg=DARK,fg="#d5e8e1").pack(anchor="w")
+        algorithm_document = document_path()
+        if algorithm_document.is_file():
+            ttk.Button(header,text="알고리즘 HTML",style="Header.TButton",command=lambda:launch_path(algorithm_document)).pack(side="right",padx=20)
+
+        main = ttk.Frame(self.root,padding=(18,12,18,10))
+        main.pack(fill="both",expand=True)
+        paths = ttk.Frame(main)
+        paths.pack(fill="x")
+        paths.columnconfigure(1,weight=1)
+        self.controls = []
+        for row,(label,var,handler) in enumerate((("원본 폴더",self.source,self.choose_source),
+                                                  ("저장 위치",self.output,self.choose_output))):
+            ttk.Label(paths,text=label,width=9).grid(row=row,column=0,sticky="w",pady=3)
+            field=ttk.Entry(paths,textvariable=var)
+            field.grid(row=row,column=1,sticky="ew",padx=(3,8),pady=3)
+            field.bind("<Return>",lambda _event:self.load_catalog())
+            select=ttk.Button(paths,text="찾아보기",command=handler)
+            select.grid(row=row,column=2,pady=3)
+            self.controls.extend((field,select))
+        scan_button=ttk.Button(paths,text="폴더 읽기",command=self.load_catalog)
+        scan_button.grid(row=0,column=3,padx=(6,0))
+        self.controls.append(scan_button)
+        self.open_btn=ttk.Button(paths,text="결과 폴더",command=self.open_result,state="disabled")
+        self.open_btn.grid(row=1,column=3,padx=(6,0))
+
+        settings_bar=ttk.Frame(main)
+        settings_bar.pack(fill="x",pady=(8,9))
+        settings=ttk.Frame(settings_bar)
+        settings.pack(side="left")
+        for label,var,bounds in (
+            ("안전 여유(px)",self.inset,(0,100)),("밝기 차이",self.gray,(3,45)),
+            ("Lab 색차",self.color,(3,45)),("병렬 작업",self.workers,(1,batch.MAX_WORKERS)),
+        ):
+            ttk.Label(settings,text=label).pack(side="left",padx=(0,3))
+            spin=ttk.Spinbox(settings,from_=bounds[0],to=bounds[1],textvariable=var,width=4)
+            spin.pack(side="left",padx=(0,12))
+            self.controls.append(spin)
+        tone_check=ttk.Checkbutton(settings,text="종이톤 보정",variable=self.paper_tone)
+        tone_check.pack(side="left",padx=(2,0))
+        self.controls.append(tone_check)
+        bleed_check=ttk.Checkbutton(settings,text="양면 비침 보정",variable=self.showthrough)
+        bleed_check.pack(side="left",padx=(8,0))
+        self.controls.append(bleed_check)
+        practical_check=ttk.Checkbutton(settings,text="실기 책",variable=self.practical,
+                                        command=self.select_practical)
+        practical_check.pack(side="left",padx=(8,0))
+        self.controls.append(practical_check)
+        self.start_btn=ttk.Button(settings_bar,text="일괄 보정 / 이어 실행",style="Accent.TButton",command=self.run_batch)
+        self.start_btn.pack(side="right")
+        self.controls.append(self.start_btn)
+        self.stop_btn=ttk.Button(settings_bar,text="중단",state="disabled",command=self.stop)
+        self.stop_btn.pack(side="right",padx=(4,7))
+
+        self.progress=ttk.Progressbar(main,style="Horizontal.TProgressbar",maximum=1)
+        self.progress.pack(fill="x",pady=(0,6))
+        statbar=ttk.Frame(main)
+        statbar.pack(fill="x",pady=(0,8))
+        ttk.Label(statbar,textvariable=self.activity,font=(FONT,9,"bold")).pack(side="left")
+        ttk.Label(statbar,textvariable=self.stats,style="Muted.TLabel",font=(FONT,9)).pack(side="right")
+
+        split=ttk.Panedwindow(main,orient="horizontal")
+        split.pack(fill="both",expand=True)
+        sidebar=ttk.Frame(split,padding=(0,0,1,0),width=390)
+        compare=ttk.Frame(split,padding=(5,0,0,0),width=650)
+        split.add(sidebar,weight=1)
+        split.add(compare,weight=3)
+        controls=ttk.Frame(sidebar)
+        controls.pack(fill="x",pady=(0,5))
+        ttk.Label(controls,text="페이지 목록",font=(FONT,12,"bold")).pack(side="left")
+        ttk.Label(controls,textvariable=self.queue_info,font=(FONT,8),style="Muted.TLabel").pack(side="right")
+        filters=ttk.Frame(sidebar)
+        filters.pack(fill="x",pady=(0,5))
+        ttk.Label(filters,text="검색").pack(side="left",padx=(0,6))
+        ttk.Entry(filters,textvariable=self.search,width=15).pack(side="left",fill="x",expand=True,padx=(0,6))
+        chooser=ttk.Combobox(filters,width=10,values=tuple(FILTERS),textvariable=self.filter,state="readonly")
+        chooser.pack(side="right")
+
+        list_box=ttk.Frame(sidebar)
+        list_box.pack(fill="both",expand=True)
+        self.tree=ttk.Treeview(list_box,columns=("status","side"),show="tree headings",selectmode="browse")
+        self.tree.heading("#0",text="파일")
+        self.tree.heading("status",text="상태")
+        self.tree.heading("side",text="책 위치")
+        self.tree.column("#0",minwidth=124,width=196,stretch=True)
+        self.tree.column("status",minwidth=91,width=98,stretch=False,anchor="center")
+        self.tree.column("side",minwidth=55,width=58,stretch=False,anchor="center")
+        for name,color in (("review","#894c21"),("partial","#894c21"),("excluded","#627169"),("error","#a03838")):
+            self.tree.tag_configure(name,foreground=color)
+        scroll=ttk.Scrollbar(list_box,orient="vertical",command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left",fill="both",expand=True)
+        scroll.pack(side="right",fill="y")
+        self.tree.bind("<<TreeviewSelect>>",self.select_page)
+        actions=ttk.Frame(sidebar)
+        actions.pack(fill="x",pady=(7,0))
+        self.mark_buttons=[]
+        for text,action in (("표지로 제외","cover"),("선택 장 보류","hold"),("자동 판정","")):
+            button=ttk.Button(actions,text=text,command=lambda flag=action:self.mark(flag))
+            button.pack(side="left",padx=(0,5))
+            self.mark_buttons.append(button)
+            button.configure(state="disabled")
+
+        row=ttk.Frame(compare)
+        row.pack(fill="x",pady=(0,5))
+        ttk.Label(row,textvariable=self.selection_name,font=(FONT,11,"bold"),width=31).pack(side="left")
+        ttk.Combobox(row,textvariable=self.view,values=VIEWS,state="readonly",width=15).pack(side="right")
+        ttk.Checkbutton(row,text="경계선",variable=self.overlays,command=self.request_preview).pack(side="right",padx=(0,7))
+        previews=ttk.Frame(compare)
+        previews.pack(fill="both",expand=True)
+        previews.columnconfigure((0,1),weight=1,uniform="pages")
+        previews.rowconfigure(1,weight=1)
+        self.canvases=[]
+        for i,label in enumerate(("원본","보정 결과")):
+            ttk.Label(previews,text=label,font=(FONT,9,"bold"),style="Muted.TLabel").grid(row=0,column=i,sticky="w",padx=5,pady=(1,5))
+            canvas=tk.Canvas(previews,bg=PAPER,highlightbackground=LINE,highlightthickness=1,width=245,height=300)
+            canvas.grid(row=1,column=i,sticky="nsew",padx=4)
+            self.canvases.append(canvas)
+            canvas.bind("<Configure>",self.resize_preview)
+        info_bar=ttk.Frame(compare)
+        info_bar.pack(fill="x",pady=(6,0))
+        ttk.Label(info_bar,textvariable=self.page_info,style="Muted.TLabel",font=(FONT,8),
+                  wraplength=660,justify="left").pack(side="left",anchor="w",fill="x",expand=True)
+        ttk.Button(info_bar,text="미리보기 갱신",command=self.request_preview).pack(side="right",padx=(6,0))
+        self.clear_preview("미리볼 페이지를 선택하세요")
+
+    def paths(self):
+        raw=self.source.get().strip()
+        if not raw:
+            raise ValueError("원본 폴더를 선택해 주세요.")
+        source=Path(raw).expanduser().resolve()
+        target=self.output.get().strip()
+        output=(Path(target).expanduser() if target else source.parent/"Scan Edge 결과").resolve()
+        self.output.set(str(output))
+        return source,output
+
+    def values(self):
+        return Settings(int(self.inset.get()),int(self.gray.get()),int(self.color.get()),
+                        paper_tone=self.paper_tone.get(), showthrough=self.showthrough.get(),
+                        practical=self.practical.get())
+
+    def select_practical(self):
+        if self.practical.get():
+            self.paper_tone.set(True)
+
+    def choose_source(self):
+        d=filedialog.askdirectory(parent=self.root,title="원본 이미지 폴더 선택")
+        if d:
+            self.source.set(d)
+            if not self.manual_output:
+                self.output.set(str(Path(d).parent/"Scan Edge 결과"))
+            self.load_catalog()
+
+    def choose_output(self):
+        d=filedialog.askdirectory(parent=self.root,title="결과를 저장할 위치 선택")
+        if d:
+            self.output.set(d)
+            self.manual_output=True
+            if self.source.get().strip():
+                self.load_catalog()
+
+    def load_catalog(self):
+        if self.busy:
+            return
+        try:
+            source,output=self.paths()
+            settings=self.values()
+        except (ValueError,OSError) as exc:
+            messagebox.showwarning("폴더 확인",str(exc),parent=self.root)
+            return
+        self.set_busy("scan")
+        self.activity.set("원본 폴더와 이전 작업 기록을 읽는 중…")
+        self.preview_token+=1
+
+        def work():
+            try:
+                jobs,ignored=batch.scan(source,output)
+                directory=batch.job_dir(source,output,settings)
+                overrides=batch.read_overrides(source,output)
+                prior=batch.history(directory,jobs,overrides,settings)
+                self.events.put(("catalog",dict(jobs=jobs,ignored=ignored,directory=directory,prior=prior,overrides=overrides)))
+            except Exception as exc:
+                self.events.put(("fail",{"message":str(exc)}))
+        threading.Thread(target=work,daemon=True,name="edge-catalog").start()
+
+    def run_batch(self):
+        if self.busy:
+            return
+        try:
+            source,output=self.paths()
+            settings=self.values()
+            workers=int(self.workers.get())
+            if not 1<=workers<=batch.MAX_WORKERS:
+                raise ValueError(f"병렬 작업 수는 1–{batch.MAX_WORKERS} 사이여야 합니다.")
+        except (ValueError,OSError) as exc:
+            messagebox.showwarning("설정 확인",str(exc),parent=self.root)
+            return
+        self.stop_signal=threading.Event()
+        self.set_busy("run")
+        self.activity.set("처리할 페이지를 준비하는 중…")
+        self.progress.configure(value=0)
+        self.preview_token+=1
+        if self.preview_future:
+            self.preview_future.cancel()
+
+        def work():
+            try:
+                summary=batch.run(source,output,settings,workers,self.stop_signal,
+                                  lambda key,payload:self.events.put((key,payload)))
+                self.events.put(("finished",summary))
+            except Exception as exc:
+                self.events.put(("fail",{"message":str(exc)}))
+        threading.Thread(target=work,daemon=False,name="edge-batch").start()
+
+    def set_busy(self, mode):
+        self.busy=mode
+        for control in self.controls:
+            control.configure(state="disabled" if mode else "normal")
+        self.stop_btn.configure(state="normal" if mode=="run" else "disabled")
+        self.update_mark_buttons()
+
+    def stop(self):
+        if self.stop_signal:
+            self.stop_signal.set()
+            self.stop_btn.configure(state="disabled")
+            self.activity.set("실행 중인 페이지를 저장하고 중단하는 중…")
+
+    def close(self):
+        if self.busy=="run":
+            self.closing=True
+            self.stop()
+            return
+        self.preview_pool.shutdown(wait=False,cancel_futures=True)
+        self.root.destroy()
+
+    def open_result(self):
+        if self.directory and self.directory.is_dir():
+            pages=self.directory/"pages"
+            launch_path(pages if pages.is_dir() else self.directory)
+
+    def apply_catalog(self,payload):
+        self.jobs=payload["jobs"]
+        self.by_name={job.name:job for job in self.jobs}
+        self.directory=payload["directory"]
+        self.records=payload["prior"]
+        if "overrides" in payload:
+            self.overrides=payload["overrides"]
+        self.open_btn.configure(state="normal" if self.directory.is_dir() else "disabled")
+        self.progress.configure(maximum=max(1,len(self.jobs)),value=len(self.records))
+        self.render_rows()
+        self.update_stats()
+        if self.jobs and not self.selected:
+            job=self.jobs[0]
+            if job.name in self.rows:
+                self.tree.selection_set(self.rows[job.name])
+
+    def pump(self):
+        processed=0
+        while processed<160:
+            try:
+                kind, data=self.events.get_nowait()
+            except queue.Empty:
+                break
+            processed+=1
+            if kind=="catalog":
+                self.set_busy("")
+                self.apply_catalog(data)
+                self.activity.set(f"이미지 {len(self.jobs):,}장 · 이어서 건너뛸 장 {len(self.records):,}장 · 제외 파일 {data['ignored']:,}개")
+            elif kind=="ready":
+                self.apply_catalog(data)
+                self.activity.set(f"{len(self.jobs):,}장 준비 · 이전 완료 {data['resumed']:,}장")
+            elif kind=="page":
+                job=data["job"]
+                self.records[job.name]=data["result"]
+                self.progress.configure(value=data["done"])
+                rate=data["processed"]/max(.01,data["elapsed"])
+                remain=(data["total"]-data["done"])/max(.01,rate)
+                if not self.stop_signal.is_set():
+                    self.activity.set(f"{data['done']:,} / {data['total']:,}장   ·   {rate:.1f}장/초   ·   남은 약 {round(remain):,}초")
+                if self.filter.get()=="전체" and job.name in self.rows:
+                    self.tree.item(self.rows[job.name],values=self.row_values(job.name),tags=(self.status(job.name),))
+                elif self.filter.get()!="전체":
+                    self.defer_rebuild()
+            elif kind=="finished":
+                self.set_busy("")
+                self.open_btn.configure(state="normal")
+                self.render_rows()
+                self.update_stats()
+                label="중단됨" if data["stopped"] else "작업 완료"
+                self.activity.set(f"{label} · {data['done']:,} / {data['total']:,}장 · 이번 {data['processed']:,}장 · {data['elapsed']:.1f}초")
+                if self.closing:
+                    self.close()
+                    return
+                self.request_preview()
+            elif kind=="fail":
+                self.set_busy("")
+                self.activity.set("작업을 계속할 수 없습니다.")
+                if self.closing:
+                    self.close()
+                    return
+                messagebox.showerror("작업 오류",data["message"],parent=self.root)
+            elif kind=="preview" and data["id"]==self.preview_token:
+                if "message" in data:
+                    self.clear_preview("미리보기를 읽을 수 없습니다")
+                    self.page_info.set(data["message"])
+                else:
+                    self.show_preview(*data["result"])
+        if processed and self.busy=="run":
+            self.update_stats()
+        self.root.after(30 if processed>=160 else 80,self.pump)
+
+    def update_stats(self):
+        counts=batch.counters(self.records)
+        self.stats.set(
+            f"보정 {counts.get('corrected',0)+counts.get('partial',0):,}  ·  "
+            f"정상 {counts.get('clean',0):,}  ·  "
+            f"검토 {counts.get('review',0)+counts.get('partial',0):,}  ·  "
+            f"표지 {counts.get('excluded',0):,}  ·  오류 {counts.get('error',0):,}"
+        )
+
+    def status(self,name):
+        if name in self.records:
+            return self.records[name]["status"]
+        return {"cover":"excluded","hold":"review"}.get(self.overrides.get(name),"waiting")
+
+    def row_values(self,name):
+        result=self.records.get(name,{})
+        override=self.overrides.get(name)
+        status=STATUS_LABELS.get(self.status(name),"대기")
+        if override and not result:
+            status="표지 지정" if override=="cover" else "보류 지정"
+        side={"L":"왼쪽","R":"오른쪽"}.get(result.get("side"),"—")
+        return status,side
+
+    def defer_rebuild(self):
+        if self.rebuild_timer is None:
+            self.rebuild_timer=self.root.after(180,self.render_rows)
+
+    def render_rows(self):
+        self.rebuild_timer=None
+        filter_by=FILTERS[self.filter.get()]
+        term=self.search.get().strip().casefold()
+        remembered=self.selected
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        self.rows={}
+        self.names_by_iid={}
+        for i,job in enumerate(self.jobs):
+            if term and term not in job.name.casefold():
+                continue
+            if filter_by is not None and self.status(job.name) not in filter_by:
+                continue
+            iid=str(i)
+            self.rows[job.name]=iid
+            self.names_by_iid[iid]=job.name
+            self.tree.insert("","end",iid=iid,text=job.name,values=self.row_values(job.name),tags=(self.status(job.name),))
+        self.queue_info.set(f"{len(self.rows):,} / {len(self.jobs):,}장")
+        if remembered in self.rows:
+            self.tree.selection_set(self.rows[remembered])
+        elif remembered not in self.by_name:
+            self.selected=None
+            self.selection_name.set("페이지 미리보기")
+            self.clear_preview("미리볼 페이지를 선택하세요")
+            self.update_mark_buttons()
+
+    def select_page(self,_event=None):
+        rows=self.tree.selection()
+        if rows:
+            name=self.names_by_iid.get(rows[0])
+            if name and name!=self.selected:
+                self.selected=name
+                self.selection_name.set(Path(name).name)
+                self.clear_preview("미리보기 준비 중")
+                self.request_preview()
+        self.update_mark_buttons()
+
+    def update_mark_buttons(self):
+        for widget in self.mark_buttons:
+            widget.configure(state="normal" if self.selected and not self.busy else "disabled")
+
+    def mark(self,mode):
+        if self.busy or not self.selected:
+            return
+        try:
+            source,output=self.paths()
+            overrides=self.overrides.copy()
+            if mode:
+                overrides[self.selected]=mode
+            else:
+                overrides.pop(self.selected,None)
+            batch.write_overrides(source,output,overrides)
+        except (ValueError,OSError) as exc:
+            messagebox.showerror("페이지 설정을 저장할 수 없습니다",str(exc),parent=self.root)
+            return
+        self.overrides=overrides
+        self.records.pop(self.selected,None)
+        if self.showthrough.get():
+            for neighbor in self.by_name[self.selected].neighbors:
+                if neighbor is not None:
+                    self.records.pop(neighbor.name, None)
+        self.activity.set("선택 장의 분류를 저장했습니다. 다음 일괄 보정에 적용됩니다.")
+        self.render_rows()
+        self.update_stats()
+        self.progress.configure(value=len(self.records))
+        self.request_preview()
+
+    def settings_changed(self):
+        if self.busy or not self.jobs:
+            return
+        try:
+            source,output=self.paths()
+            new_directory=batch.job_dir(source,output,self.values())
+        except (ValueError,OSError):
+            return
+        if new_directory!=self.directory:
+            self.directory=new_directory
+            self.records={}
+            self.progress.configure(value=0)
+            self.activity.set("설정이 바뀌었습니다. 일괄 실행 시 같은 설정의 작업 기록을 확인합니다.")
+            self.render_rows()
+            self.update_stats()
+            self.open_btn.configure(state="normal" if self.directory.is_dir() else "disabled")
+            self.request_preview()
+
+    def resize_preview(self,_event):
+        if self.resize_timer:
+            self.root.after_cancel(self.resize_timer)
+        self.resize_timer=self.root.after(240,self.request_preview)
+
+    def request_preview(self):
+        if self.preview_timer:
+            self.root.after_cancel(self.preview_timer)
+        self.preview_token+=1
+        if self.preview_future:
+            self.preview_future.cancel()
+        if self.selected and self.selected in self.by_name:
+            self.page_info.set("미리보기를 읽는 중…")
+        self.preview_timer=self.root.after(100,self.schedule_preview)
+
+    def schedule_preview(self):
+        self.preview_timer=None
+        if not self.selected or self.selected not in self.by_name:
+            return
+        if self.busy=="run" and self.selected not in self.records:
+            self.clear_preview("처리가 끝난 뒤 미리볼 수 있습니다")
+            self.page_info.set("처리 중인 페이지의 미리보기는 배치와 동시에 계산하지 않습니다.")
+            return
+        try:
+            settings=self.values()
+        except ValueError as exc:
+            self.page_info.set(str(exc))
+            return
+        job=self.by_name[self.selected]
+        previous=self.records.get(job.name)
+        if previous and previous["status"]=="error":
+            self.clear_preview("입력 또는 저장 오류")
+            self.page_info.set(previous["note"])
+            return
+        if self.preview_future:
+            self.preview_future.cancel()
+        self.preview_token+=1
+        token=self.preview_token
+        size=(min(max(150,c.winfo_width()-13) for c in self.canvases),
+              min(max(170,c.winfo_height()-13) for c in self.canvases))
+        args=(job,settings,self.overrides.get(job.name,""),previous,self.directory,
+              self.view.get(),self.overlays.get(),size,batch.reverse_inputs(job, settings, self.overrides))
+        self.page_info.set("미리보기를 읽는 중…")
+        def work():
+            try:
+                output=preview_render(*args)
+                self.events.put(("preview",dict(id=token,result=output)))
+            except Exception as exc:
+                self.events.put(("preview",dict(id=token,message=str(exc))))
+        self.preview_future=self.preview_pool.submit(work)
+
+    def clear_preview(self,notice):
+        for canvas in self.canvases:
+            canvas.delete("all")
+            canvas.create_text(max(canvas.winfo_width(),220)//2,max(canvas.winfo_height(),165)//2,
+                               text=notice,font=(FONT,9),fill=MUTED,width=185)
+
+    def show_preview(self,frames,result,saved):
+        self.images=[ImageTk.PhotoImage(image) for image in frames]
+        for canvas,photo in zip(self.canvases,self.images):
+            canvas.delete("all")
+            canvas.create_image(canvas.winfo_width()//2,canvas.winfo_height()//2,image=photo)
+        left=result.get("left_limit")
+        right=result.get("right_limit")
+        widths = [f"{value}px" if value is not None else "보류" for value in (left,right)]
+        dims=f" · 기준 왼쪽 {widths[0]} / 오른쪽 {widths[1]}" if left is not None or right is not None else ""
+        if self.practical.get() and (left is not None or right is not None):
+            widths = []
+            for key in ("left_profile","right_profile"):
+                depths = [depth for _,_,depth in result.get(key,[])]
+                widths.append(f"{min(depths)}–{max(depths)}px" if depths else "보류")
+            dims = f" · 허용 폭 왼쪽 {widths[0]} / 오른쪽 {widths[1]}"
+            bands = [label for label,depth in zip(("왼쪽","오른쪽"),result.get("paper_bands",[])) if depth]
+            if bands:
+                dims += f" · {'·'.join(bands)} 색 띠 보호"
+        anchor=ANCHOR_LABELS.get(result.get("right_anchor",""))
+        if anchor:
+            dims+=f" · 오른쪽 {anchor}"
+        for key,label,baseline in (("left","왼쪽",left),("right","오른쪽",right)):
+            profile=result.get(key+"_profile",[])
+            widest=max((depth for _,_,depth in profile),default=0)
+            if baseline is not None and widest>baseline:
+                dims+=f" · {label} 모서리 최대 {widest}px"
+        result_status=STATUS_LABELS.get(result["status"],"")
+        side={"L":"왼쪽 페이지","R":"오른쪽 페이지"}.get(result.get("side"),"")
+        saved_label="저장 결과" if saved else "미리보기"
+        minor=result.get("minor_candidates",0)
+        minor_label=f" · 미세 후보 {minor}곳 기록" if minor else ""
+        paper_changed=result.get("paper_changed",0)
+        tone_label=f" · 종이톤 {paper_changed:,}px" if paper_changed else ""
+        bleed_count=result.get("bleed_changed",0)
+        bleed_state=BLEED_LABELS.get(result.get("bleed_state"), "")
+        bleed_label=f" · {bleed_state}" if bleed_state else ""
+        if bleed_count:
+            bleed_label+=f" {bleed_count:,}px"
+        self.page_info.set(f"{saved_label} · {result_status} {side}{dims}{tone_label}{bleed_label} · {result.get('note','')}{minor_label}")
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--source",type=Path)
+    parser.add_argument("--output",type=Path)
+    options=parser.parse_args()
+    root=tk.Tk()
+    ScanEdge(root,options.source,options.output)
+    root.mainloop()
+
+
+if __name__=="__main__":
+    main()
