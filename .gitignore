@@ -4,14 +4,14 @@ __pycache__/
 .venv/
 .env
 .env.*
-/desktop-app/Windows/
-/desktop-app/build/
-/desktop-app/dist/
-/desktop-app/fixtures/
-/desktop-app/desktop-algorithm.html
+/Windows/
+/build/
+/dist/
+/fixtures/
+/desktop-algorithm.html
 /edge-analysis/
 /샘플/
 /필기지우기 기능 후/
 /iPhone 16 Pro - */
 Scan Edge 결과/
-/desktop-app/models/
+/models/

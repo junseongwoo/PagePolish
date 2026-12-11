@@ -148,10 +148,11 @@ class ZoomWindow:
     (고화질 2배 결과는 자기 해상도 그대로 쓰므로 실제로 늘어난 픽셀을 볼 수 있다.)"""
     MIN, MAX = .05, 16.0
 
-    def __init__(self, master, on_close=None):
+    def __init__(self, master, on_close=None, on_step=None):
         self.on_close = on_close
+        self.on_step = on_step           # ←/→: 목록의 이전/다음 페이지 (delta -1/+1)
         self.win = tk.Toplevel(master)
-        self.win.title("자세히 보기 — 휠: 확대/축소 · 드래그: 이동 · 0: 화면 맞춤 · 1: 원본 100%")
+        self.win.title("자세히 보기 — ←/→: 이전/다음 페이지 · 휠: 위아래 이동 · Shift+휠: 좌우 · Ctrl+휠: 확대/축소 · 드래그: 이동 · 0: 화면 맞춤 · 1: 100%")
         self.win.geometry("1400x900")
         self.win.configure(bg=PAPER)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -178,7 +179,7 @@ class ZoomWindow:
             ttk.Label(body, textvariable=var, font=(FONT, 9, "bold"), style="Muted.TLabel").grid(row=0, column=i, sticky="w", padx=4, pady=(0, 4))
             c = tk.Canvas(body, bg="#d9d6d0", highlightthickness=0, cursor="fleur")
             c.grid(row=1, column=i, sticky="nsew", padx=4)
-            c.bind("<Configure>", lambda _e: self.schedule())
+            c.bind("<Configure>", lambda _e: self.resized())
             c.bind("<ButtonPress-1>", self.drag_start)
             c.bind("<B1-Motion>", self.drag_move)
             c.bind("<MouseWheel>", self.wheel)                     # Windows / macOS
@@ -186,15 +187,38 @@ class ZoomWindow:
             c.bind("<Button-5>", lambda e: self.wheel(e, -120))
             self.canvases.append(c)
         for key, cmd in (("0", self.fit), ("1", lambda: self.set_zoom(1.0)), ("2", lambda: self.set_zoom(2.0)),
-                         ("4", lambda: self.set_zoom(4.0))):
+                         ("4", lambda: self.set_zoom(4.0)), ("<Home>", self.top),
+                         ("<Next>", lambda: self.pan(0, .85)), ("<Prior>", lambda: self.pan(0, -.85)),
+                         ("<Down>", lambda: self.pan(0, .15)), ("<Up>", lambda: self.pan(0, -.15)),
+                         ("<Shift-Right>", lambda: self.pan(.15, 0)), ("<Shift-Left>", lambda: self.pan(-.15, 0))):
             self.win.bind(key, lambda _e, f=cmd: f())
+        # ←/→는 페이지 넘기기 (좌우 이동은 Shift+←/→, Shift+휠, 드래그)
+        self.win.bind("<Left>", lambda _e: self.step(-1))
+        self.win.bind("<Right>", lambda _e: self.step(1))
         self.images = [None, None]       # RGB 배열
         self.photos = [None, None]
         self.zoom = 1.0                  # 원본 픽셀 1개가 화면 몇 픽셀인지
         self.cx = self.cy = 0.0          # 화면 가운데가 가리키는 원본 좌표
         self.pending = None
         self.drag = None
-        self.fitted = True
+        self.first = True
+        self.fitted = False              # 화면 맞춤 상태면 창 크기가 바뀔 때 다시 맞춘다
+        self.name = None
+
+    def step(self, delta):
+        if self.on_step:
+            self.on_step(delta)
+        return "break"
+
+    def loading(self, name):
+        """←/→로 고른 페이지를 읽는 동안 제목에 표시한다. 그림은 미리보기가 끝나면 바뀐다."""
+        self.title.set(f"{name}  (불러오는 중…)")
+
+    def resized(self):
+        if self.fitted:
+            self.fit()
+        else:
+            self.schedule()
 
     def lift(self):
         self.win.deiconify()
@@ -207,7 +231,7 @@ class ZoomWindow:
             self.on_close()
 
     def set_images(self, original, fixed, name=""):
-        same_page = self.images[0] is not None and self.images[0].shape == original.shape and self.title.get() == name
+        self.name = name
         self.images = [np.ascontiguousarray(original[:, :, ::-1]), np.ascontiguousarray(fixed[:, :, ::-1])]
         h, w = original.shape[:2]
         fh, fw = fixed.shape[:2]
@@ -215,10 +239,14 @@ class ZoomWindow:
         self.labels[0].set(f"원본  {w}×{h}")
         extra = "  (고화질 2배)" if fw != w else ""
         self.labels[1].set(f"보정 결과  {fw}×{fh}{extra}")
-        if not same_page:
+        if self.first or self.fitted:
+            # 처음 열면 페이지 전체가 보이게 화면 맞춤. 맞춤 상태로 페이지를 넘기면 새 페이지도 맞춘다
+            # (창이 아직 그려지기 전이면 크기가 정해질 때 <Configure>에서 다시 맞춘다)
+            self.first = False
             self.win.update_idletasks()
             self.fit()
         else:
+            # 확대해 둔 상태면 다른 페이지로 바꿔도 배율·위치를 유지해 같은 자리를 비교할 수 있게 한다
             self.schedule()
 
     def view_size(self):
@@ -232,12 +260,14 @@ class ZoomWindow:
         vw, vh = self.view_size()
         self.zoom = min(vw / w, vh / h)
         self.cx, self.cy = w / 2, h / 2
+        self.fitted = True
         self.schedule()
 
     def set_zoom(self, zoom, anchor=None):
         if self.images[0] is None:
             return
         zoom = min(self.MAX, max(self.MIN, zoom))
+        self.fitted = False
         if anchor is not None:                                   # 커서 아래 지점을 고정한 채 확대
             ax, ay = anchor
             vw, vh = self.view_size()
@@ -248,10 +278,32 @@ class ZoomWindow:
         self.zoom = zoom
         self.schedule()
 
+    def top(self):
+        if self.images[0] is None:
+            return
+        w = self.images[0].shape[1]
+        vw, vh = self.view_size()
+        self.cx = w / 2 if w * self.zoom <= vw else vw / 2 / self.zoom
+        self.cy = vh / 2 / self.zoom
+        self.schedule()
+
+    def pan(self, fx, fy):
+        vw, vh = self.view_size()
+        self.cx += fx * vw / self.zoom
+        self.cy += fy * vh / self.zoom
+        self.schedule()
+
     def wheel(self, event, delta=None):
         step = (delta if delta is not None else event.delta)
-        factor = 1.25 if step > 0 else 1 / 1.25
-        self.set_zoom(self.zoom * factor, (event.x, event.y))
+        ctrl = bool(event.state & 0x0004)
+        shift = bool(event.state & 0x0001)
+        if ctrl:                                                  # Ctrl+휠: 커서 기준 확대/축소
+            factor = 1.25 if step > 0 else 1 / 1.25
+            self.set_zoom(self.zoom * factor, (event.x, event.y))
+        elif shift:                                               # Shift+휠: 좌우 이동
+            self.pan(-.12 if step > 0 else .12, 0)
+        else:                                                     # 휠: 위아래 이동 (페이지 읽듯이)
+            self.pan(0, -.12 if step > 0 else .12)
 
     def drag_start(self, event):
         self.drag = (event.x, event.y, self.cx, self.cy)
@@ -294,9 +346,10 @@ class ZoomWindow:
             return
         h, w = self.images[0].shape[:2]
         # 시야가 이미지 밖으로 너무 나가지 않게
-        self.cx = min(max(self.cx, 0), w)
-        self.cy = min(max(self.cy, 0), h)
         vw, vh = self.view_size()
+        hx, hy = vw / 2 / self.zoom, vh / 2 / self.zoom           # 화면 반쪽이 원본 몇 픽셀인지
+        self.cx = w / 2 if 2 * hx >= w else min(max(self.cx, hx), w - hx)
+        self.cy = h / 2 if 2 * hy >= h else min(max(self.cy, hy), h - hy)
         for i, (canvas, image) in enumerate(zip(self.canvases, self.images)):
             scale = image.shape[1] / w
             out, ox, oy = self.render(image, scale, vw, vh)
@@ -350,7 +403,7 @@ class ScanEdge:
         self.showthrough = tk.BooleanVar(value=False)
         self.practical = tk.BooleanVar(value=False)
         self.restore = tk.StringVar(value=RESTORE_LABELS["off"])
-        self.box_lift = tk.StringVar(value="55")
+        self.box_lift = tk.StringVar(value="0")
         self.keep_2x = tk.BooleanVar(value=True)
         self.workers = tk.StringVar(value=str(batch.default_workers()))
         self.search = tk.StringVar()
@@ -451,7 +504,7 @@ class ScanEdge:
         self.controls.append(practical_check)
         restore_bar=ttk.Frame(main)
         restore_bar.pack(fill="x",pady=(0,9))
-        ttk.Label(restore_bar,text="글자·페이지 복원").pack(side="left",padx=(0,4))
+        ttk.Label(restore_bar,text="추가 정리").pack(side="left",padx=(0,4))
         restore_box=ttk.Combobox(restore_bar,width=24,values=tuple(RESTORE_CHOICES),
                                  textvariable=self.restore,state="readonly")
         restore_box.pack(side="left",padx=(0,12))
@@ -899,12 +952,29 @@ class ScanEdge:
             self.page_info.set("먼저 목록에서 페이지를 선택해 미리보기를 띄워 주세요.")
             return
         if self.zoom_window is None:
-            self.zoom_window=ZoomWindow(self.root,on_close=self.zoom_closed)
+            self.zoom_window=ZoomWindow(self.root,on_close=self.zoom_closed,on_step=self.step_page)
         self.zoom_window.set_images(*self.full_arrays,self.selected or "")
         self.zoom_window.lift()
 
     def zoom_closed(self):
         self.zoom_window=None
+
+    def step_page(self,delta):
+        """자세히 보기 창의 ←/→: 목록(현재 필터·검색 기준)의 이전/다음 페이지를 고른다.
+        선택이 바뀌면 평소처럼 미리보기를 계산하고, 끝나면 자세히 보기 창도 새 페이지로 바뀐다."""
+        rows=self.tree.get_children()
+        if not rows:
+            return
+        current=self.rows.get(self.selected)
+        index=rows.index(current) if current in rows else (-1 if delta>0 else len(rows))
+        target=index+delta
+        if not 0<=target<len(rows):
+            return
+        self.tree.selection_set(rows[target])
+        self.tree.see(rows[target])
+        name=self.names_by_iid.get(rows[target])
+        if self.zoom_window is not None and name:
+            self.zoom_window.loading(Path(name).name)
 
     def clear_preview(self,notice):
         for canvas in self.canvases:
@@ -956,12 +1026,9 @@ class ScanEdge:
         restore_state=result.get("restore_state","")
         restore_label=""
         if restore_state:
-            restore_label=" · "+RESTORE_LABELS["hybrid" if restore_state=="hybrid" else "b"]
-            if restore_state.startswith("b_fallback"):
-                restore_label+="(고화질 실패)"
             seconds=result.get("timings",{}).get("restore")
             if seconds:
-                restore_label+=f" {seconds:.1f}초"
+                restore_label=f" · 추가 정리 {seconds:.1f}초"
         self.page_info.set(f"{saved_label} · {result_status} {side}{dims}{tone_label}{bleed_label}{restore_label} · {result.get('note','')}{minor_label}")
 
 

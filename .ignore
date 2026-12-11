@@ -1,9 +1,9 @@
 __pycache__/
 .pytest_cache/
 .venv/
-/desktop-app/Windows/
-/desktop-app/models/
-/desktop-app/fixtures/
-/desktop-app/desktop-algorithm.html
+/Windows/
+/models/
+/fixtures/
+/desktop-algorithm.html
 /edge-analysis/
 Scan Edge 결과/

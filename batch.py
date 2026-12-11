@@ -74,7 +74,7 @@ def job_dir(source: Path, output: Path, settings: Settings) -> Path:
         identity.append(FINGER_OUTLINE_VERSION)
     if restore_mode != "off":
         identity.append([RESTORE_VERSION, restore_mode, box_lift, keep_2x if restore_mode == "hybrid" else None])
-        label += " · 고화질" if restore_mode == "hybrid" else " · 글자선명"
+        label += " · 고화질" if restore_mode == "hybrid" else " · 박스제본"
         if restore_mode == "hybrid" and keep_2x:
             label += "2x"
     key = json.dumps(identity, sort_keys=True)

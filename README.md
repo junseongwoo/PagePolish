@@ -8,7 +8,7 @@
 
 - 책 가장자리의 손가락 흔적과 제본부 그림자를 줄이고, 글자와 표에 닿는 부분은 최대한 보존합니다.
 - 필요에 따라 종이톤을 정리하거나, 같은 종이의 앞면과 뒷면을 맞춰 뒷장 비침을 줄입니다.
-- 조명 얼룩과 페이지 끝 자국을 정리하고 글자를 또렷하게 만듭니다. 고화질 모드는 Real-ESRGAN으로 글자를 2배 해상도로 다시 그립니다.
+- 연한 회색 박스와 제본부 그림자를 추가로 정리할 수 있습니다. 고화질 모드는 Real-ESRGAN으로 글자를 2배 해상도로 다시 그립니다.
 - 폴더 단위로 처리하고, 결과를 미리 보거나 검토가 필요한 페이지만 모아 볼 수 있습니다. `자세히 보기`로 원본과 결과를 같은 위치에서 확대해 비교합니다.
 
 ## 실행
@@ -16,17 +16,17 @@
 Windows에서 Python 3.12 기준으로 확인했습니다. PowerShell에서 저장소 폴더를 열고 실행하세요.
 
 ```powershell
-py -3.12 -m pip install -r desktop-app/requirements.txt
-py -3.12 desktop-app/app.py
+py -3.12 -m pip install -r requirements.txt
+py -3.12 app.py
 ```
 
-고화질 모드에는 PyTorch가 필요합니다. 호환되는 NVIDIA GPU에서 CUDA를 쓰려면 `desktop-app/install_gpu.bat`을 실행하세요. 모델은 처음 사용할 때 공식 Real-ESRGAN 릴리스에서 받습니다.
+고화질 모드에는 PyTorch가 필요합니다. 호환되는 NVIDIA GPU에서 CUDA를 쓰려면 `install_gpu.bat`을 실행하세요. 모델은 처음 사용할 때 공식 Real-ESRGAN 릴리스에서 받습니다.
 
 앱에서 원본 이미지 폴더와 결과 폴더를 고르세요. 결과 폴더를 비워 두면 원본 폴더 옆의 `Scan Edge 결과`에 저장합니다. 먼저 몇 장을 돌려 보고 원하는 보정 옵션을 고르면 됩니다.
 
 버전별로 손본 내용은 [변경 기록](CHANGELOG.md)에 정리했습니다.
 
-테스트는 `py -3.12 -m unittest discover -s desktop-app`으로 실행합니다. 공개 저장소에는 교재 스캔을 포함하지 않아 해당 이미지가 필요한 테스트는 로컬 자료가 있을 때 실행됩니다.
+Windows 빌드, 분석 자료, 테스트 파일과 모델 가중치는 로컬 보관 폴더에 둡니다.
 
 ## 이용 조건
 

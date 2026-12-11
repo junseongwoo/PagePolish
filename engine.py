@@ -33,7 +33,7 @@ REVIEW_LABELS = {
     "gutter": "제본 경계 확인 필요", "outer": "본문 바깥 경계 확인 필요",
 }
 ANCHOR_LABELS = {"chapter":"Chapter 선", "panel":"설명 박스", "body":"본문·표"}
-RESTORE_LABELS = {"off": "끔", "b": "글자 선명 (B)", "hybrid": "고화질 (Real-ESRGAN + B)"}
+RESTORE_LABELS = {"off": "끔", "b": "박스·제본부 정리", "hybrid": "고화질 (Real-ESRGAN)"}
 BLEED_LABELS = {
     "applied": "양면 비침 보정", "no_rear": "뒷면 후보 없음", "side": "쪽 방향 확인 필요",
     "rear_side": "뒷면 방향 불일치", "unmatched": "뒷면 글자 일치 부족", "read_error": "뒷면 읽기 실패",
@@ -49,7 +49,7 @@ class Settings:
     showthrough: bool = False
     practical: bool = False
     restore: str = "off"        # off | b | hybrid
-    box_lift: int = 55          # 회색 박스 바탕을 밝히는 정도(%)
+    box_lift: int = 0           # 회색 박스 바탕을 밝히는 정도(%), 0 = 원본 박스 색 그대로
     keep_2x: bool = True        # hybrid 결과를 2배 크기로 저장
 
     def __post_init__(self) -> None:
@@ -158,11 +158,14 @@ def read_and_analyze(
 
 
 def finish_restore(image: np.ndarray, settings: Settings, result: Result) -> None:
-    """기존 보정 결과 위에 조명 평탄화·가장자리 정리·글자 복원을 적용한다.
+    """2.3 보정 결과 위에 회색 박스 고르게·제본부 띠 정리(·고화질)를 적용한다. 본문과 종이톤은 건드리지 않는다.
     hybrid + keep_2x면 결과가 원본의 2배 크기다(width/height는 원본 기준 유지)."""
     base = image if result.corrected is None else result.corrected
     output, applied = restore(base, settings.restore, settings.box_lift / 100, settings.keep_2x)
     result.restore_state = applied
+    touched = output.shape != base.shape or bool(np.any(output != base))
+    if not touched:
+        return                                                    # 고칠 박스·띠가 없으면 2.3 결과 그대로
     same = output if output.shape == image.shape else cv2.resize(
         output, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_AREA)
     result.changed = int(np.count_nonzero(np.any(cv2.absdiff(same, image) > 2, axis=2)))
