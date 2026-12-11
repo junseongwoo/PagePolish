@@ -1,3 +1,5 @@
 numpy==2.5.5
 opencv-python-headless==5.1.0.95
 Pillow==13.0.0
+# 고화질(Real-ESRGAN) 모드용. RTX 그래픽카드를 쓰려면 아래 대신 install_gpu.bat 로 CUDA판을 설치하세요.
+torch

@@ -14,7 +14,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 import batch
-from engine import ANCHOR_LABELS, BLEED_LABELS, STATUS_LABELS, VERSION, Settings, read_and_analyze, read_image
+from engine import ANCHOR_LABELS, BLEED_LABELS, RESTORE_LABELS, STATUS_LABELS, VERSION, Settings, read_and_analyze, read_image
+import cv2
+from restore import device_name
 
 
 INK = "#14312c"
@@ -30,6 +32,7 @@ FILTERS = {
     "전체": None, "검토 필요": {"review", "partial"}, "보정됨": {"corrected", "partial"},
     "표지 제외": {"excluded"}, "정상": {"clean"}, "오류": {"error"}, "대기": {"waiting"},
 }
+RESTORE_CHOICES = {label: key for key, label in RESTORE_LABELS.items()}
 VIEWS = ("전체 페이지", "왼쪽 엣지 확대", "오른쪽 엣지 확대")
 
 
@@ -104,6 +107,10 @@ def preview_render(job, settings, override, previous, directory, view, overlays,
         result = estimate.record()
         fixed = estimate.corrected if estimate.corrected is not None else original
     h,w = original.shape[:2]
+    full = (original, fixed)                     # 자세히 보기 창용 원본 해상도 (고화질이면 보정본은 2배)
+    if fixed.shape[:2] != (h,w):
+        # 고화질(2배) 결과는 비교·확대 화면에서 원본 크기로 맞춘다
+        fixed = cv2.resize(fixed,(w,h),interpolation=cv2.INTER_AREA)
     focus = (0,0,w,h)
     if view != VIEWS[0]:
         left = view == VIEWS[1]
@@ -132,7 +139,173 @@ def preview_render(job, settings, override, previous, directory, view, overlays,
         photo = photo.crop(focus)
         photo.thumbnail(size, Image.Resampling.LANCZOS)
         frames.append(photo)
-    return frames,result,previous is not None
+    return frames,result,previous is not None,full
+
+
+class ZoomWindow:
+    """원본과 보정 결과를 같은 위치·배율로 맞춰 보는 창.
+    화면에 보이는 부분만 원본 해상도 배열에서 잘라 그때그때 다시 그리므로 확대해도 깨지지 않는다.
+    (고화질 2배 결과는 자기 해상도 그대로 쓰므로 실제로 늘어난 픽셀을 볼 수 있다.)"""
+    MIN, MAX = .05, 16.0
+
+    def __init__(self, master, on_close=None):
+        self.on_close = on_close
+        self.win = tk.Toplevel(master)
+        self.win.title("자세히 보기 — 휠: 확대/축소 · 드래그: 이동 · 0: 화면 맞춤 · 1: 원본 100%")
+        self.win.geometry("1400x900")
+        self.win.configure(bg=PAPER)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        bar = ttk.Frame(self.win, padding=(10, 8))
+        bar.pack(fill="x")
+        self.title = tk.StringVar()
+        ttk.Label(bar, textvariable=self.title, font=(FONT, 10, "bold")).pack(side="left")
+        self.zoom_text = tk.StringVar()
+        for text, cmd in (("화면 맞춤 (0)", self.fit), ("100% (1)", lambda: self.set_zoom(1.0)),
+                          ("200% (2)", lambda: self.set_zoom(2.0)), ("400% (4)", lambda: self.set_zoom(4.0))):
+            ttk.Button(bar, text=text, command=cmd).pack(side="right", padx=(6, 0))
+        self.smooth = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="부드럽게 확대", variable=self.smooth, command=self.redraw).pack(side="right", padx=(12, 0))
+        ttk.Label(bar, textvariable=self.zoom_text, style="Muted.TLabel").pack(side="right", padx=(12, 0))
+        body = ttk.Frame(self.win, padding=(10, 0, 10, 10))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure((0, 1), weight=1, uniform="z")
+        body.rowconfigure(1, weight=1)
+        self.labels = []
+        self.canvases = []
+        for i, label in enumerate(("원본", "보정 결과")):
+            var = tk.StringVar(value=label)
+            self.labels.append(var)
+            ttk.Label(body, textvariable=var, font=(FONT, 9, "bold"), style="Muted.TLabel").grid(row=0, column=i, sticky="w", padx=4, pady=(0, 4))
+            c = tk.Canvas(body, bg="#d9d6d0", highlightthickness=0, cursor="fleur")
+            c.grid(row=1, column=i, sticky="nsew", padx=4)
+            c.bind("<Configure>", lambda _e: self.schedule())
+            c.bind("<ButtonPress-1>", self.drag_start)
+            c.bind("<B1-Motion>", self.drag_move)
+            c.bind("<MouseWheel>", self.wheel)                     # Windows / macOS
+            c.bind("<Button-4>", lambda e: self.wheel(e, 120))     # Linux
+            c.bind("<Button-5>", lambda e: self.wheel(e, -120))
+            self.canvases.append(c)
+        for key, cmd in (("0", self.fit), ("1", lambda: self.set_zoom(1.0)), ("2", lambda: self.set_zoom(2.0)),
+                         ("4", lambda: self.set_zoom(4.0))):
+            self.win.bind(key, lambda _e, f=cmd: f())
+        self.images = [None, None]       # RGB 배열
+        self.photos = [None, None]
+        self.zoom = 1.0                  # 원본 픽셀 1개가 화면 몇 픽셀인지
+        self.cx = self.cy = 0.0          # 화면 가운데가 가리키는 원본 좌표
+        self.pending = None
+        self.drag = None
+        self.fitted = True
+
+    def lift(self):
+        self.win.deiconify()
+        self.win.lift()
+        self.win.focus_force()
+
+    def close(self):
+        self.win.destroy()
+        if self.on_close:
+            self.on_close()
+
+    def set_images(self, original, fixed, name=""):
+        same_page = self.images[0] is not None and self.images[0].shape == original.shape and self.title.get() == name
+        self.images = [np.ascontiguousarray(original[:, :, ::-1]), np.ascontiguousarray(fixed[:, :, ::-1])]
+        h, w = original.shape[:2]
+        fh, fw = fixed.shape[:2]
+        self.title.set(name)
+        self.labels[0].set(f"원본  {w}×{h}")
+        extra = "  (고화질 2배)" if fw != w else ""
+        self.labels[1].set(f"보정 결과  {fw}×{fh}{extra}")
+        if not same_page:
+            self.win.update_idletasks()
+            self.fit()
+        else:
+            self.schedule()
+
+    def view_size(self):
+        c = self.canvases[0]
+        return max(50, c.winfo_width()), max(50, c.winfo_height())
+
+    def fit(self):
+        if self.images[0] is None:
+            return
+        h, w = self.images[0].shape[:2]
+        vw, vh = self.view_size()
+        self.zoom = min(vw / w, vh / h)
+        self.cx, self.cy = w / 2, h / 2
+        self.schedule()
+
+    def set_zoom(self, zoom, anchor=None):
+        if self.images[0] is None:
+            return
+        zoom = min(self.MAX, max(self.MIN, zoom))
+        if anchor is not None:                                   # 커서 아래 지점을 고정한 채 확대
+            ax, ay = anchor
+            vw, vh = self.view_size()
+            px = self.cx + (ax - vw / 2) / self.zoom
+            py = self.cy + (ay - vh / 2) / self.zoom
+            self.cx = px - (ax - vw / 2) / zoom
+            self.cy = py - (ay - vh / 2) / zoom
+        self.zoom = zoom
+        self.schedule()
+
+    def wheel(self, event, delta=None):
+        step = (delta if delta is not None else event.delta)
+        factor = 1.25 if step > 0 else 1 / 1.25
+        self.set_zoom(self.zoom * factor, (event.x, event.y))
+
+    def drag_start(self, event):
+        self.drag = (event.x, event.y, self.cx, self.cy)
+
+    def drag_move(self, event):
+        if not self.drag:
+            return
+        x, y, cx, cy = self.drag
+        self.cx = cx - (event.x - x) / self.zoom
+        self.cy = cy - (event.y - y) / self.zoom
+        self.schedule()
+
+    def schedule(self):
+        if self.pending is None:
+            self.pending = self.win.after(15, self.redraw)
+
+    def render(self, image, scale, vw, vh):
+        """원본 좌표계의 현재 시야를, 이 이미지(scale배 해상도) 자체 픽셀에서 잘라 화면 크기로 만든다."""
+        H, W = image.shape[:2]
+        z = self.zoom / scale                                    # 이 이미지 픽셀 1개 → 화면 픽셀
+        x0 = self.cx * scale - vw / 2 / z
+        y0 = self.cy * scale - vh / 2 / z
+        sx0, sy0 = max(0, int(np.floor(x0))), max(0, int(np.floor(y0)))
+        sx1, sy1 = min(W, int(np.ceil(x0 + vw / z)) + 1), min(H, int(np.ceil(y0 + vh / z)) + 1)
+        if sx1 <= sx0 or sy1 <= sy0:
+            return None, 0, 0
+        crop = image[sy0:sy1, sx0:sx1]
+        dw = max(1, round((sx1 - sx0) * z))
+        dh = max(1, round((sy1 - sy0) * z))
+        if z < 1:
+            method = cv2.INTER_AREA
+        else:
+            method = cv2.INTER_LANCZOS4 if self.smooth.get() else cv2.INTER_NEAREST
+        out = cv2.resize(crop, (dw, dh), interpolation=method)
+        return out, round((sx0 - x0) * z), round((sy0 - y0) * z)
+
+    def redraw(self):
+        self.pending = None
+        if self.images[0] is None:
+            return
+        h, w = self.images[0].shape[:2]
+        # 시야가 이미지 밖으로 너무 나가지 않게
+        self.cx = min(max(self.cx, 0), w)
+        self.cy = min(max(self.cy, 0), h)
+        vw, vh = self.view_size()
+        for i, (canvas, image) in enumerate(zip(self.canvases, self.images)):
+            scale = image.shape[1] / w
+            out, ox, oy = self.render(image, scale, vw, vh)
+            canvas.delete("all")
+            if out is None:
+                continue
+            self.photos[i] = ImageTk.PhotoImage(Image.fromarray(out))
+            canvas.create_image(ox, oy, image=self.photos[i], anchor="nw")
+        self.zoom_text.set(f"원본 기준 {self.zoom * 100:.0f}%")
 
 
 class ScanEdge:
@@ -176,16 +349,22 @@ class ScanEdge:
         self.paper_tone = tk.BooleanVar(value=False)
         self.showthrough = tk.BooleanVar(value=False)
         self.practical = tk.BooleanVar(value=False)
+        self.restore = tk.StringVar(value=RESTORE_LABELS["off"])
+        self.box_lift = tk.StringVar(value="55")
+        self.keep_2x = tk.BooleanVar(value=True)
         self.workers = tk.StringVar(value=str(batch.default_workers()))
         self.search = tk.StringVar()
         self.filter = tk.StringVar(value="전체")
         self.view = tk.StringVar(value=VIEWS[0])
         self.overlays = tk.BooleanVar(value=False)
+        self.full_arrays = None
+        self.zoom_window = None
         self.build()
         self.search.trace_add("write",lambda *_:self.defer_rebuild())
         self.filter.trace_add("write",lambda *_:self.defer_rebuild())
         self.view.trace_add("write",lambda *_:self.request_preview())
-        for var in (self.inset,self.gray,self.color,self.paper_tone,self.showthrough,self.practical):
+        for var in (self.inset,self.gray,self.color,self.paper_tone,self.showthrough,self.practical,
+                    self.restore,self.box_lift,self.keep_2x):
             var.trace_add("write",lambda *_:self.settings_changed())
         self.root.after(70,self.pump)
         if initial_source:
@@ -270,6 +449,21 @@ class ScanEdge:
                                         command=self.select_practical)
         practical_check.pack(side="left",padx=(8,0))
         self.controls.append(practical_check)
+        restore_bar=ttk.Frame(main)
+        restore_bar.pack(fill="x",pady=(0,9))
+        ttk.Label(restore_bar,text="글자·페이지 복원").pack(side="left",padx=(0,4))
+        restore_box=ttk.Combobox(restore_bar,width=24,values=tuple(RESTORE_CHOICES),
+                                 textvariable=self.restore,state="readonly")
+        restore_box.pack(side="left",padx=(0,12))
+        self.controls.append(restore_box)
+        ttk.Label(restore_bar,text="회색 박스 밝기(%)").pack(side="left",padx=(0,3))
+        lift_spin=ttk.Spinbox(restore_bar,from_=0,to=95,increment=5,textvariable=self.box_lift,width=4)
+        lift_spin.pack(side="left",padx=(0,12))
+        self.controls.append(lift_spin)
+        keep_check=ttk.Checkbutton(restore_bar,text="고화질은 2배 크기로 저장",variable=self.keep_2x)
+        keep_check.pack(side="left")
+        self.controls.append(keep_check)
+        ttk.Label(restore_bar,text=f"연산 장치: {device_name()}",style="Muted.TLabel").pack(side="right")
         self.start_btn=ttk.Button(settings_bar,text="일괄 보정 / 이어 실행",style="Accent.TButton",command=self.run_batch)
         self.start_btn.pack(side="right")
         self.controls.append(self.start_btn)
@@ -330,6 +524,7 @@ class ScanEdge:
         ttk.Label(row,textvariable=self.selection_name,font=(FONT,11,"bold"),width=31).pack(side="left")
         ttk.Combobox(row,textvariable=self.view,values=VIEWS,state="readonly",width=15).pack(side="right")
         ttk.Checkbutton(row,text="경계선",variable=self.overlays,command=self.request_preview).pack(side="right",padx=(0,7))
+        ttk.Button(row,text="자세히 보기",command=self.open_zoom).pack(side="right",padx=(0,7))
         previews=ttk.Frame(compare)
         previews.pack(fill="both",expand=True)
         previews.columnconfigure((0,1),weight=1,uniform="pages")
@@ -341,6 +536,7 @@ class ScanEdge:
             canvas.grid(row=1,column=i,sticky="nsew",padx=4)
             self.canvases.append(canvas)
             canvas.bind("<Configure>",self.resize_preview)
+            canvas.bind("<Double-Button-1>",lambda _e:self.open_zoom())
         info_bar=ttk.Frame(compare)
         info_bar.pack(fill="x",pady=(6,0))
         ttk.Label(info_bar,textvariable=self.page_info,style="Muted.TLabel",font=(FONT,8),
@@ -361,7 +557,8 @@ class ScanEdge:
     def values(self):
         return Settings(int(self.inset.get()),int(self.gray.get()),int(self.color.get()),
                         paper_tone=self.paper_tone.get(), showthrough=self.showthrough.get(),
-                        practical=self.practical.get())
+                        practical=self.practical.get(), restore=RESTORE_CHOICES.get(self.restore.get(),"off"),
+                        box_lift=int(self.box_lift.get()), keep_2x=self.keep_2x.get())
 
     def select_practical(self):
         if self.practical.get():
@@ -697,13 +894,28 @@ class ScanEdge:
                 self.events.put(("preview",dict(id=token,message=str(exc))))
         self.preview_future=self.preview_pool.submit(work)
 
+    def open_zoom(self):
+        if not self.full_arrays:
+            self.page_info.set("먼저 목록에서 페이지를 선택해 미리보기를 띄워 주세요.")
+            return
+        if self.zoom_window is None:
+            self.zoom_window=ZoomWindow(self.root,on_close=self.zoom_closed)
+        self.zoom_window.set_images(*self.full_arrays,self.selected or "")
+        self.zoom_window.lift()
+
+    def zoom_closed(self):
+        self.zoom_window=None
+
     def clear_preview(self,notice):
         for canvas in self.canvases:
             canvas.delete("all")
             canvas.create_text(max(canvas.winfo_width(),220)//2,max(canvas.winfo_height(),165)//2,
                                text=notice,font=(FONT,9),fill=MUTED,width=185)
 
-    def show_preview(self,frames,result,saved):
+    def show_preview(self,frames,result,saved,full=None):
+        self.full_arrays=full
+        if self.zoom_window is not None and full is not None:
+            self.zoom_window.set_images(*full,self.selected or "")
         self.images=[ImageTk.PhotoImage(image) for image in frames]
         for canvas,photo in zip(self.canvases,self.images):
             canvas.delete("all")
@@ -741,7 +953,16 @@ class ScanEdge:
         bleed_label=f" · {bleed_state}" if bleed_state else ""
         if bleed_count:
             bleed_label+=f" {bleed_count:,}px"
-        self.page_info.set(f"{saved_label} · {result_status} {side}{dims}{tone_label}{bleed_label} · {result.get('note','')}{minor_label}")
+        restore_state=result.get("restore_state","")
+        restore_label=""
+        if restore_state:
+            restore_label=" · "+RESTORE_LABELS["hybrid" if restore_state=="hybrid" else "b"]
+            if restore_state.startswith("b_fallback"):
+                restore_label+="(고화질 실패)"
+            seconds=result.get("timings",{}).get("restore")
+            if seconds:
+                restore_label+=f" {seconds:.1f}초"
+        self.page_info.set(f"{saved_label} · {result_status} {side}{dims}{tone_label}{bleed_label}{restore_label} · {result.get('note','')}{minor_label}")
 
 
 def main():

@@ -22,6 +22,7 @@ import cv2
 from bleedthrough import SHOWTHROUGH_VERSION
 from engine import (ANCHOR_LABELS, BLEED_LABELS, EDGE_VERSION, FINGER_OUTLINE_VERSION, IMAGE_SUFFIXES, PAPER_TONE_VERSION,
                     PRACTICAL_VERSION, STATUS_LABELS, Result, Settings, read_and_analyze)
+from restore import RESTORE_VERSION
 
 MAX_WORKERS = 8
 TERMINAL = {"clean", "corrected", "partial", "review", "excluded"}
@@ -56,6 +57,9 @@ def job_dir(source: Path, output: Path, settings: Settings) -> Path:
     tone_enabled = options.pop("paper_tone")
     bleed_enabled = options.pop("showthrough")
     practical = options.pop("practical")
+    restore_mode = options.pop("restore")
+    box_lift = options.pop("box_lift")
+    keep_2x = options.pop("keep_2x")
     version = [EDGE_VERSION, PAPER_TONE_VERSION] if tone_enabled else EDGE_VERSION
     identity = [version, options]
     if bleed_enabled:
@@ -68,6 +72,11 @@ def job_dir(source: Path, output: Path, settings: Settings) -> Path:
         label = " · 실기" + label
     else:
         identity.append(FINGER_OUTLINE_VERSION)
+    if restore_mode != "off":
+        identity.append([RESTORE_VERSION, restore_mode, box_lift, keep_2x if restore_mode == "hybrid" else None])
+        label += " · 고화질" if restore_mode == "hybrid" else " · 글자선명"
+        if restore_mode == "hybrid" and keep_2x:
+            label += "2x"
     key = json.dumps(identity, sort_keys=True)
     return project_dir(source,output) / f"여유-{settings.inset}px{label} - {stable_hash(key)}"
 

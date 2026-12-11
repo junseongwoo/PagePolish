@@ -2,6 +2,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 /desktop-app/Windows/
+/desktop-app/models/
 /desktop-app/fixtures/
 /desktop-app/desktop-algorithm.html
 /edge-analysis/

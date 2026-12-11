@@ -11,10 +11,11 @@ from PIL import Image
 from bleedthrough import suppress_bleedthrough
 from paper_texture import nearby_paper_texture
 from paper_tone import repair_paper_tone, to_lab
+from restore import RESTORE_MODES, restore
 
 cv2.setNumThreads(1)
 
-VERSION = "2.3"
+VERSION = "2.4"
 EDGE_VERSION = "1.7"
 FINGER_OUTLINE_VERSION = "1"
 PAPER_TONE_VERSION = "1.5"
@@ -32,6 +33,7 @@ REVIEW_LABELS = {
     "gutter": "제본 경계 확인 필요", "outer": "본문 바깥 경계 확인 필요",
 }
 ANCHOR_LABELS = {"chapter":"Chapter 선", "panel":"설명 박스", "body":"본문·표"}
+RESTORE_LABELS = {"off": "끔", "b": "글자 선명 (B)", "hybrid": "고화질 (Real-ESRGAN + B)"}
 BLEED_LABELS = {
     "applied": "양면 비침 보정", "no_rear": "뒷면 후보 없음", "side": "쪽 방향 확인 필요",
     "rear_side": "뒷면 방향 불일치", "unmatched": "뒷면 글자 일치 부족", "read_error": "뒷면 읽기 실패",
@@ -46,10 +48,15 @@ class Settings:
     paper_tone: bool = False
     showthrough: bool = False
     practical: bool = False
+    restore: str = "off"        # off | b | hybrid
+    box_lift: int = 55          # 회색 박스 바탕을 밝히는 정도(%)
+    keep_2x: bool = True        # hybrid 결과를 2배 크기로 저장
 
     def __post_init__(self) -> None:
         if not (0 <= self.inset <= 100 and 3 <= self.gray_delta <= 45 and 3 <= self.color_delta <= 45):
             raise ValueError("여유 폭은 0–100px, 밝기와 색차 기준은 3–45 사이여야 합니다.")
+        if self.restore not in RESTORE_MODES or not 0 <= self.box_lift <= 95:
+            raise ValueError("글자 복원 방식 또는 회색 박스 밝기(0–95%)가 올바르지 않습니다.")
 
 
 @dataclass
@@ -78,6 +85,7 @@ class Result:
     bleed_changed: int = 0
     bleed_state: str = ""
     reverse_file: str = ""
+    restore_state: str = ""
     corrected: np.ndarray | None = field(default=None, repr=False)
 
     def record(self) -> dict:
@@ -142,7 +150,31 @@ def read_and_analyze(
         started = perf_counter()
         finish_showthrough(image, result, reverse_paths)
         result.timings["showthrough"] = perf_counter() - started
+    if settings.restore != "off" and result.status != "excluded" and override != "hold":
+        started = perf_counter()
+        finish_restore(image, settings, result)
+        result.timings["restore"] = perf_counter() - started
     return image, result
+
+
+def finish_restore(image: np.ndarray, settings: Settings, result: Result) -> None:
+    """기존 보정 결과 위에 조명 평탄화·가장자리 정리·글자 복원을 적용한다.
+    hybrid + keep_2x면 결과가 원본의 2배 크기다(width/height는 원본 기준 유지)."""
+    base = image if result.corrected is None else result.corrected
+    output, applied = restore(base, settings.restore, settings.box_lift / 100, settings.keep_2x)
+    result.restore_state = applied
+    same = output if output.shape == image.shape else cv2.resize(
+        output, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_AREA)
+    result.changed = int(np.count_nonzero(np.any(cv2.absdiff(same, image) > 2, axis=2)))
+    result.corrected = output
+    label = RESTORE_LABELS["hybrid" if applied == "hybrid" else "b"]
+    if applied.startswith("b_fallback:"):
+        label += " · 고화질 실패: " + applied.split(":", 1)[1]
+    if result.status in ("clean", "review"):
+        result.status = "corrected" if result.status == "clean" else "partial"
+        result.note = label + " 적용." if result.status == "corrected" else result.note + " · " + label
+    else:
+        result.note += " · " + label
 
 
 def finish_showthrough(image: np.ndarray, result: Result, reverse_paths: tuple[Path | None, Path | None]) -> None:
