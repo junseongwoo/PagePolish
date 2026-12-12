@@ -94,18 +94,61 @@ def draw_guides(photo: Image.Image, record: dict) -> None:
         draw.line(points,fill=tint,width=3)
 
 
-def preview_render(job, settings, override, previous, directory, view, overlays, size, rears=None):
+class _Cache:
+    """최근에 읽은 페이지를 기억해 ←/→로 오갈 때 디스크 읽기·PNG 해독·미리보기 계산을 다시 하지 않는다.
+    파일의 수정 시각·크기를 키에 넣으므로 다시 보정해 파일이 바뀌면 자동으로 새로 읽는다."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.items = {}
+        self.lock = threading.Lock()
+
+    def get(self, key, make):
+        with self.lock:
+            if key in self.items:
+                value = self.items.pop(key)
+                self.items[key] = value                      # 최근 사용으로 갱신
+                return value
+        value = make()                                       # 잠금 밖에서 계산 (미리 읽기와 동시에 돌 수 있게)
+        with self.lock:
+            self.items[key] = value
+            while len(self.items) > self.limit:
+                self.items.pop(next(iter(self.items)))
+        return value
+
+
+_IMAGES = _Cache(24)         # 원본·보정본 해독 결과 (페이지 12장 앞뒤 분량)
+_ESTIMATES = _Cache(6)       # 아직 저장 결과가 없는 페이지의 미리보기 계산 결과
+
+
+def _stamp(path: Path):
+    st = path.stat()
+    return str(path), st.st_mtime_ns, st.st_size
+
+
+def cached_image(path: Path) -> np.ndarray:
+    return _IMAGES.get(("img",) + _stamp(path), lambda: read_image(path))
+
+
+def page_arrays(job, settings, override, previous, directory, rears=None):
+    """(원본, 보정본, 기록) — 저장된 결과가 있으면 파일에서, 없으면 미리보기 계산으로."""
     if previous is not None:
-        original = read_image(job.source)
-        result = previous
-        changed = result.get("changed",0)
-        fixed = read_image(directory/"pages"/result["file"]) if changed else original
-    else:
-        prev_rear, next_rear = rears or (None, None)
-        reverse_paths = (prev_rear.source if prev_rear else None, next_rear.source if next_rear else None)
+        original = cached_image(job.source)
+        changed = previous.get("changed",0)
+        fixed = cached_image(directory/"pages"/previous["file"]) if changed else original
+        return original, fixed, previous
+    prev_rear, next_rear = rears or (None, None)
+    reverse_paths = (prev_rear.source if prev_rear else None, next_rear.source if next_rear else None)
+    key = ("est",) + _stamp(job.source) + (repr(settings), override,
+           tuple(_stamp(p) if p else None for p in reverse_paths))
+    def make():
         original, estimate = read_and_analyze(job.source, settings, override, reverse_paths)
-        result = estimate.record()
         fixed = estimate.corrected if estimate.corrected is not None else original
+        return original, fixed, estimate.record()
+    return _ESTIMATES.get(key, make)
+
+
+def preview_render(job, settings, override, previous, directory, view, overlays, size, rears=None):
+    original, fixed, result = page_arrays(job, settings, override, previous, directory, rears)
     h,w = original.shape[:2]
     full = (original, fixed)                     # 자세히 보기 창용 원본 해상도 (고화질이면 보정본은 2배)
     if fixed.shape[:2] != (h,w):
@@ -132,12 +175,21 @@ def preview_render(job, settings, override, previous, directory, view, overlays,
         top = min(h-dy,max(0,center-dy//2))
         focus = (x0,top,x0+dx,top+dy)
     frames = []
+    x0,y0,x1,y1 = focus
     for arr in (original,fixed):
-        photo = Image.fromarray(np.ascontiguousarray(arr[:,:,::-1]))
         if overlays:
+            photo = Image.fromarray(np.ascontiguousarray(arr[:,:,::-1]))
             draw_guides(photo,result)
-        photo = photo.crop(focus)
-        photo.thumbnail(size, Image.Resampling.LANCZOS)
+            photo = photo.crop(focus)
+            photo.thumbnail(size, Image.Resampling.LANCZOS)
+        else:
+            # 안내선이 없으면 필요한 부분만 잘라 OpenCV로 줄인다 (전체 페이지를 PIL로 옮기지 않아 훨씬 빠름)
+            crop = arr[y0:y1,x0:x1]
+            scale = min(1.0, size[0]/crop.shape[1], size[1]/crop.shape[0])
+            if scale < 1:
+                crop = cv2.resize(crop,(max(1,round(crop.shape[1]*scale)),max(1,round(crop.shape[0]*scale))),
+                                  interpolation=cv2.INTER_AREA)
+            photo = Image.fromarray(cv2.cvtColor(crop,cv2.COLOR_BGR2RGB))
         frames.append(photo)
     return frames,result,previous is not None,full
 
@@ -195,7 +247,7 @@ class ZoomWindow:
         # ←/→는 페이지 넘기기 (좌우 이동은 Shift+←/→, Shift+휠, 드래그)
         self.win.bind("<Left>", lambda _e: self.step(-1))
         self.win.bind("<Right>", lambda _e: self.step(1))
-        self.images = [None, None]       # RGB 배열
+        self.images = [None, None]       # BGR 배열
         self.photos = [None, None]
         self.zoom = 1.0                  # 원본 픽셀 1개가 화면 몇 픽셀인지
         self.cx = self.cy = 0.0          # 화면 가운데가 가리키는 원본 좌표
@@ -232,7 +284,7 @@ class ZoomWindow:
 
     def set_images(self, original, fixed, name=""):
         self.name = name
-        self.images = [np.ascontiguousarray(original[:, :, ::-1]), np.ascontiguousarray(fixed[:, :, ::-1])]
+        self.images = [original, fixed]  # BGR 그대로 보관, 그릴 부분만 RGB로 바꾼다 (페이지 넘길 때 전체 복사 없음)
         h, w = original.shape[:2]
         fh, fw = fixed.shape[:2]
         self.title.set(name)
@@ -337,7 +389,7 @@ class ZoomWindow:
             method = cv2.INTER_AREA
         else:
             method = cv2.INTER_LANCZOS4 if self.smooth.get() else cv2.INTER_NEAREST
-        out = cv2.resize(crop, (dw, dh), interpolation=method)
+        out = cv2.cvtColor(cv2.resize(crop, (dw, dh), interpolation=method), cv2.COLOR_BGR2RGB)
         return out, round((sx0 - x0) * z), round((sy0 - y0) * z)
 
     def redraw(self):
@@ -372,6 +424,9 @@ class ScanEdge:
 
         self.events: queue.Queue = queue.Queue()
         self.preview_pool = ThreadPoolExecutor(max_workers=1,thread_name_prefix="edge-preview")
+        self.prefetch_pool = ThreadPoolExecutor(max_workers=1,thread_name_prefix="edge-prefetch")
+        self.prefetch_futures = []
+        self.step_direction = 1
         self.preview_token = 0
         self.preview_future = None
         self.preview_timer = None
@@ -705,6 +760,7 @@ class ScanEdge:
             self.stop()
             return
         self.preview_pool.shutdown(wait=False,cancel_futures=True)
+        self.prefetch_pool.shutdown(wait=False,cancel_futures=True)
         self.root.destroy()
 
     def open_result(self):
@@ -781,7 +837,8 @@ class ScanEdge:
                     self.show_preview(*data["result"])
         if processed and self.busy=="run":
             self.update_stats()
-        self.root.after(30 if processed>=160 else 80,self.pump)
+        waiting = self.preview_future is not None and not self.preview_future.done()
+        self.root.after(30 if processed>=160 else (15 if waiting or not self.events.empty() else 80),self.pump)
 
     def update_stats(self):
         counts=batch.counters(self.records)
@@ -909,7 +966,8 @@ class ScanEdge:
             self.preview_future.cancel()
         if self.selected and self.selected in self.by_name:
             self.page_info.set("미리보기를 읽는 중…")
-        self.preview_timer=self.root.after(100,self.schedule_preview)
+        # 자세히 보기에서 ←/→로 넘길 때는 기다리지 않는다 (연타는 토큰으로 마지막 것만 보여 준다)
+        self.preview_timer=self.root.after(15 if self.zoom_window is not None else 100,self.schedule_preview)
 
     def schedule_preview(self):
         self.preview_timer=None
@@ -970,6 +1028,7 @@ class ScanEdge:
         target=index+delta
         if not 0<=target<len(rows):
             return
+        self.step_direction=1 if delta>0 else -1
         self.tree.selection_set(rows[target])
         self.tree.see(rows[target])
         name=self.names_by_iid.get(rows[target])
@@ -982,7 +1041,47 @@ class ScanEdge:
             canvas.create_text(max(canvas.winfo_width(),220)//2,max(canvas.winfo_height(),165)//2,
                                text=notice,font=(FONT,9),fill=MUTED,width=185)
 
+    def prefetch_neighbors(self):
+        """보고 있는 페이지의 다음 2장·이전 1장을 미리 읽어 둔다 (넘기는 방향 우선).
+        저장 결과가 있는 페이지는 파일 해독만, 없는 페이지는 바로 다음 장만 미리보기 계산까지."""
+        for future in self.prefetch_futures:
+            future.cancel()
+        self.prefetch_futures=[]
+        if self.busy=="run" or not self.selected:
+            return
+        rows=self.tree.get_children()
+        current=self.rows.get(self.selected)
+        if current not in rows:
+            return
+        try:
+            settings=self.values()
+        except ValueError:
+            return
+        index=rows.index(current)
+        d=self.step_direction
+        for rank,target in enumerate((index+d,index+2*d,index-d)):
+            if not 0<=target<len(rows):
+                continue
+            name=self.names_by_iid.get(rows[target])
+            job=self.by_name.get(name)
+            if job is None:
+                continue
+            previous=self.records.get(name)
+            if previous is not None and previous.get("status")=="error":
+                continue
+            if previous is None and rank>0:
+                continue                                   # 미리보기 계산은 무거우니 바로 다음 장만
+            args=(job,settings,self.overrides.get(name,""),previous,self.directory,
+                  batch.reverse_inputs(job,settings,self.overrides))
+            def warm(args=args):
+                try:
+                    page_arrays(*args)
+                except Exception:
+                    pass                                   # 미리 읽기 실패는 무시 (실제로 볼 때 다시 시도)
+            self.prefetch_futures.append(self.prefetch_pool.submit(warm))
+
     def show_preview(self,frames,result,saved,full=None):
+        self.root.after(1,self.prefetch_neighbors)
         self.full_arrays=full
         if self.zoom_window is not None and full is not None:
             self.zoom_window.set_images(*full,self.selected or "")
